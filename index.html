@@ -84,6 +84,8 @@
   .url-tag .url-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--teal); font-weight: 500; }
   .url-tag .url-remove { cursor: pointer; color: var(--muted); font-size: 1rem; flex-shrink: 0; line-height: 1; }
   .url-tag .url-remove:hover { color: var(--red); }
+  .url-tag { flex-wrap: wrap; }
+  .url-error { flex-basis: 100%; font-size: 0.7rem; color: var(--red); line-height: 1.4; }
 
   /* ── Action buttons ── */
   .actions { display: flex; gap: 10px; margin-bottom: 6px; }
@@ -208,6 +210,8 @@
   .flag-footer-btn:hover { background: #c44d00; }
   .flag-footer-btn.active { background: #c44d00; outline: 2px solid rgba(255,255,255,0.3); }
 
+  .cutoff-box { background: #fff8f0; border: 1.5px solid var(--flag-col); color: var(--body); padding: 12px 16px; border-radius: 8px; font-size: 0.84rem; line-height: 1.6; margin-bottom: 16px; }
+  .cutoff-box strong { color: var(--flag-col); }
   .error-box { background: #fef2f2; border: 1px solid #fca5a5; color: var(--red); padding: 12px 16px; border-radius: 8px; font-size: 0.84rem; line-height: 1.6; }
 
   /* ── API Key modal ── */
@@ -276,7 +280,7 @@
     <span style="font-size:1.4rem;vertical-align:middle;margin-left:8px;">📰</span>
   </div>
   <div style="display:flex;align-items:center;gap:14px;">
-    <span style="font-size:0.62rem;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:rgba(255,255,255,0.2);">v1.0</span>
+    <span style="font-size:0.62rem;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:rgba(255,255,255,0.35);" id="appVersion">v1.1 · Updated 9/12/2026</span>
     <button class="key-status unset" id="keyStatusBtn" onclick="showKeyModal()">⚿ API Key</button>
   </div>
 </header>
@@ -568,7 +572,11 @@ async function extractDocx(file) {
 }
 
 async function extractPdf(file) {
-  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  return extractPdfData(await file.arrayBuffer());
+}
+
+async function extractPdfData(data) {
+  const pdf = await pdfjsLib.getDocument({ data }).promise;
   let text = '';
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
@@ -617,32 +625,79 @@ function renderUrlList() {
       <span style="font-size:0.68rem;color:${e.status==='fetched'?'var(--green)':e.status==='failed'?'var(--red)':'var(--amber)'}">
         ${e.status==='fetched'?'✓ Ready':e.status==='failed'?'✕ Failed':'… Fetching'}</span>
       <span class="url-remove" onclick="removeUrl('${e.url.replace(/'/g,"\\'")}')">×</span>
+      ${e.status==='failed' && e.error ? `<div class="url-error">${escHtml(e.error)}</div>` : ''}
     </div>`).join('');
 }
 
+// Opens the exact URL with the web_fetch tool and uses the page text it
+// returns word for word, so sources are never Claude's own summary.
 async function fetchUrl(entry) {
+  const PASTE_HINT = 'Copy the text and paste it into Source Documents instead.';
   try {
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": getKey(),
-        "anthropic-version": "2023-06-01",
-        "anthropic-dangerous-direct-browser-access": "true"
-      },
-      body: JSON.stringify({
-        model: "claude-sonnet-4-20250514", max_tokens: 2000,
-        tools: [{ type: "web_search_20250305", name: "web_search" }],
-        system: "Fetch the given URL and return ONLY the main readable text — no HTML, no menus, no ads.",
-        messages: [{ role: "user", content: `Fetch main text from: ${entry.url}` }]
-      })
-    });
-    const data = await response.json();
-    const text = data.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
-    entry.status  = text.length > 50 ? 'fetched' : 'failed';
-    entry.content = text.length > 50 ? `[From ${entry.url}]:\n${text}` : '';
-  } catch { entry.status = 'failed'; }
+    const messages = [{ role: 'user', content:
+      `Use the web_fetch tool to open this exact URL: ${entry.url}\n\n` +
+      `Do not search for or open any other page. After fetching, reply with one line only: ` +
+      `"OK" if the page shows the full article or document, or "BLOCKED: <short reason>" if it is paywalled, ` +
+      `a login page, an error page, or only shows a teaser.` }];
+    const body = {
+      model: 'claude-sonnet-5-5', max_tokens: 1000,
+      thinking: { type: 'between_tools' },
+      tools: [{ type: 'web_fetch_20260318', name: 'web_fetch', max_uses: 2 }],
+      messages
+    };
+
+    // Server tools can pause a long turn; continue it up to 3 times.
+    let data, allContent = [];
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const response = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': getKey(),
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true'
+        },
+        body: JSON.stringify(body)
+      });
+      data = await response.json();
+      if (!response.ok || data.error) throw new Error(data.error?.message || `API error ${response.status}`);
+      allContent = allContent.concat(data.content || []);
+      if (data.stop_reason !== 'pause_turn') break;
+      body.messages = [...messages, { role: 'assistant', content: allContent }];
+    }
+
+    const fetches = allContent.filter(b => b.type === 'web_fetch_tool_result').map(b => b.content || {});
+    const ok      = fetches.find(c => c.type === 'web_fetch_result');
+    const err     = fetches.find(c => c.type === 'web_fetch_tool_result_error');
+    if (!ok) throw new Error(`Couldn't open that page${err ? ` (${err.error_code})` : ''}. ${PASTE_HINT}`);
+
+    const reply = allContent.filter(b => b.type === 'text').map(b => b.text).join(' ').trim();
+    const blocked = reply.match(/^BLOCKED\b:?\s*(.*)/i);
+    if (blocked) throw new Error(`Couldn't read the full page${blocked[1] ? ` (${blocked[1].trim()})` : ''}. ${PASTE_HINT}`);
+
+    const text = (await documentText(ok.content)).trim();
+    if (text.length < 50) throw new Error(`The page had no readable text. ${PASTE_HINT}`);
+    const title = ok.content?.title ? ` — ${ok.content.title}` : '';
+    entry.status  = 'fetched';
+    entry.content = `[From ${entry.url}${title}]:\n${text}`;
+  } catch (e) {
+    console.error(e);
+    entry.status = 'failed';
+    entry.error  = e.message || `Couldn't open that page. ${PASTE_HINT}`;
+  }
   renderUrlList();
+}
+
+// Turn a web_fetch document block into plain text (PDFs are read with PDF.js).
+async function documentText(doc) {
+  const src = doc && doc.source;
+  if (!src) return '';
+  if (src.type === 'text') return src.data || '';
+  if (src.type === 'base64' && src.media_type === 'application/pdf') {
+    const bytes = Uint8Array.from(atob(src.data), c => c.charCodeAt(0));
+    return extractPdfData(bytes);
+  }
+  return '';
 }
 
 // ── Clear all ─────────────────────────────────────────────────
@@ -891,18 +946,27 @@ async function runCheck() {
           "anthropic-dangerous-direct-browser-access": "true"
         },
       body: JSON.stringify({
-        model: "claude-sonnet-4-5-20250929", max_tokens: 8000,
+        model: "claude-sonnet-5-5", max_tokens: 16000,
+        thinking: { type: "between_tools" },
         system: SYSTEM_PROMPT,
         messages: [{ role: "user", content: userMessage }]
       })
     });
-    if (!response.ok) throw new Error(`API request failed: ${response.status}`);
-    const data = await response.json();
-    if (data.error) throw new Error(`API error: ${data.error.message}`);
-    const raw = data.content.map(b => b.text || '').join('');
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error) throw new Error(`API error: ${data.error?.message || response.status}`);
+    if (data.stop_reason === 'refusal') throw new Error('Claude declined to check this story. Try running it again, or remove any part of the text that may have triggered it.');
+    const raw = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
     reportItems = parseDelimitedResponse(raw);
-    if (reportItems.length === 0) throw new Error('No fact-check items found. Please try again.');
+
+    // If the reply hit the length limit, the last item may be half-written: drop it
+    // and tell the reporter exactly where the check stopped.
+    const cutOff = data.stop_reason === 'max_tokens';
+    if (cutOff && reportItems.length > 1) reportItems.pop();
+    if (reportItems.length === 0) throw new Error(cutOff
+      ? 'The check ran out of room before finishing a single item. Try checking a shorter section of the story.'
+      : 'No fact-check items found. Please try again.');
     renderReport(reportItems);
+    if (cutOff) showCutOffWarning(reportItems, draft);
   } catch (err) {
     document.getElementById('reportWrapper').classList.add('visible');
     document.getElementById('reportBody').innerHTML =
@@ -913,6 +977,19 @@ async function runCheck() {
     document.getElementById('runBtn').disabled = false;
     document.getElementById('loading').classList.remove('visible');
   }
+}
+
+// ── Cut-off warning ───────────────────────────────────────────
+function showCutOffWarning(items, draft) {
+  const total   = draft.split(/\n+/).filter(p => p.trim()).length;
+  const lastNum = Math.max(0, ...items.map(i => parseInt(i.para, 10)).filter(n => !isNaN(n)));
+  const where   = lastNum ? `around paragraph ${lastNum}${total ? ` of ${total}` : ''}` : 'partway through';
+  const box = document.createElement('div');
+  box.className = 'cutoff-box';
+  box.innerHTML = `<strong>⚠ Check stopped early.</strong> The report ran out of room ${where}. ` +
+    `Anything after that has <strong>not</strong> been checked. ` +
+    `To finish, run the check again with only the remaining paragraphs in the draft box.`;
+  document.getElementById('reportBody').prepend(box);
 }
 
 // ── Render name warnings ──────────────────────────────────────
