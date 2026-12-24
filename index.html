@@ -869,6 +869,7 @@ async function runCheck() {
   renderNameWarnings(nameWarnings);
 
   document.getElementById('runBtn').disabled = true;
+  document.getElementById('runBtn').textContent = 'Checking…';
   document.getElementById('loading').classList.add('visible');
   document.getElementById('reportWrapper').classList.remove('visible');
   showFlaggedOnly = false;
@@ -914,6 +915,7 @@ async function runCheck() {
     console.error(err);
   } finally {
     document.getElementById('runBtn').disabled = false;
+    document.getElementById('runBtn').textContent = 'Run fact check';
     document.getElementById('loading').classList.remove('visible');
   }
 }
